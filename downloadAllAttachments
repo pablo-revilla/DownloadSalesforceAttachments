@@ -26,13 +26,9 @@ def connect_to_salesforce():
         return None
 
 def sanitize_path(name):
-    """
-    Removes or replaces characters that are illegal in filenames 
-    (e.g., /, \, :, *, ?, ", <, >, |)
-    """
+    """Removes or replaces characters that are illegal in filenames."""
     if not name:
         return "Unknown"
-    # Replace illegal characters with an underscore
     return re.sub(r'[\\/*?:"<>|]', "_", name)
 
 def download_file(url, session_id, save_path):
@@ -42,9 +38,7 @@ def download_file(url, session_id, save_path):
         'Content-Type': 'application/json'
     }
     try:
-        # Ensure the directory exists right before saving (extra safety)
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
-        
         response = requests.get(url, headers=headers, stream=True)
         if response.status_code == 200:
             with open(save_path, 'wb') as f:
@@ -52,7 +46,6 @@ def download_file(url, session_id, save_path):
                     f.write(chunk)
             return True
         else:
-            print(f"Error downloading {url}: Status {response.status_code}")
             return False
     except Exception as e:
         print(f"Failed to save file to {save_path}: {e}")
@@ -66,60 +59,77 @@ def main():
     session_id = sf.session_id
     base_url = f"https://{sf.sf_instance}"
 
-    # 1. DOWNLOAD LEGACY ATTACHMENTS (00P)
-    print("\n--- Processing Legacy Attachments ---")
-    attachment_query = """
-        SELECT Id, Name, Parent.Name, Body 
-        FROM Attachment 
-        WHERE Parent.Type = 'Account'
-    """
+    # --- STEP 1: GET ALL ACCOUNT IDS AND NAMES ---
+    print("Fetching Account list...")
+    account_records = sf.query_all("SELECT Id, Name FROM Account")['records']
+    account_map = {acc['Id']: acc['Name'] for acc in account_records}
+    account_ids = list(account_map.keys())
+    
+    if not account_ids:
+        print("No Accounts found.")
+        return
+
+    # --- STEP 2: DOWNLOAD LEGACY ATTACHMENTS (00P) ---
+    print(f"\n--- Processing Legacy Attachments for {len(account_ids)} accounts ---")
+    # Attachments don't have the same strict restriction, so we can query by Parent.Type
+    attachment_query = "SELECT Id, Name, ParentId, Body FROM Attachment WHERE Parent.Type = 'Account'"
     attachments = sf.query_all(attachment_query)['records']
     
     for att in attachments:
-        # Sanitize Names
         raw_file_name = att['Name']
-        raw_acc_name = att['Parent']['Name'] if att['Parent'] else "Unknown_Account"
+        acc_id = att['ParentId']
+        raw_acc_name = account_map.get(acc_id, "Unknown_Account")
         
         file_name = sanitize_path(raw_file_name)
         account_name = sanitize_path(raw_acc_name)
         
         body_url = f"{base_url}{att['Body']}"
+        save_path = os.path.join(OUTPUT_DIR, account_name, "Legacy_Attachments", file_name)
         
-        # Build Path: Salesforce_Downloads / Account_Name / Legacy_Attachments / file.ext
-        acc_path = os.path.join(OUTPUT_DIR, account_name, "Legacy_Attachments")
-        save_path = os.path.join(acc_path, file_name)
-        
-        print(f"Downloading Attachment: {file_name} for {account_name}...")
+        print(f"Downloading Attachment: {file_name} ({account_name})...")
         download_file(body_url, session_id, save_path)
 
-    # 2. DOWNLOAD MODERN FILES (ContentDocument)
-    print("\n--- Processing Modern Files ---")
-    file_query = """
-        SELECT ContentDocument.Title, ContentDocument.FileExtension, 
-               ContentDocument.LatestPublishedVersionId, LinkedEntity.Name
-        FROM ContentDocumentLink 
-        WHERE LinkedEntity.Type = 'Account'
-    """
-    files = sf.query_all(file_query)['records']
+    # --- STEP 3: DOWNLOAD MODERN FILES (ContentDocumentLink) ---
+    print("\n--- Processing Modern Files (Files/Content) ---")
     
-    for f_link in files:
-        doc = f_link['ContentDocument']
-        raw_acc_name = f_link['LinkedEntity']['Name']
+    # We must query ContentDocumentLink using specific LinkedEntityIds.
+    # We'll process them in batches of 200 to be efficient.
+    batch_size = 200
+    for i in range(0, len(account_ids), batch_size):
+        batch_ids = account_ids[i:i + batch_size]
+        ids_string = "('" + "','".join(batch_ids) + "')"
         
-        account_name = sanitize_path(raw_acc_name)
-        version_id = doc['LatestPublishedVersionId']
-        title = sanitize_path(doc['Title'])
-        ext = doc['FileExtension']
+        file_query = f"""
+            SELECT ContentDocument.Title, ContentDocument.FileExtension, 
+                   ContentDocument.LatestPublishedVersionId, LinkedEntityId
+            FROM ContentDocumentLink 
+            WHERE LinkedEntityId IN {ids_string}
+        """
         
-        file_full_name = f"{title}.{ext}" if ext else title
-        download_url = f"{base_url}/services/data/v60.0/sobjects/ContentVersion/{version_id}/VersionData"
-        
-        # Build Path: Salesforce_Downloads / Account_Name / Files / file.ext
-        acc_path = os.path.join(OUTPUT_DIR, account_name, "Files")
-        save_path = os.path.join(acc_path, file_full_name)
-        
-        print(f"Downloading File: {file_full_name} for {account_name}...")
-        download_file(download_url, session_id, save_path)
+        try:
+            links = sf.query_all(file_query)['records']
+            for link in links:
+                doc = link['ContentDocument']
+                acc_id = link['LinkedEntityId']
+                
+                # Filter to only handle files linked to Accounts (in case of other links)
+                if not acc_id.startswith('001'): 
+                    continue
+                    
+                account_name = sanitize_path(account_map.get(acc_id, "Unknown_Account"))
+                version_id = doc['LatestPublishedVersionId']
+                title = sanitize_path(doc['Title'])
+                ext = doc['FileExtension']
+                
+                file_full_name = f"{title}.{ext}" if ext else title
+                download_url = f"{base_url}/services/data/v60.0/sobjects/ContentVersion/{version_id}/VersionData"
+                
+                save_path = os.path.join(OUTPUT_DIR, account_name, "Files", file_full_name)
+                
+                print(f"Downloading File: {file_full_name} ({account_name})...")
+                download_file(download_url, session_id, save_path)
+        except Exception as e:
+            print(f"Error querying batch starting at index {i}: {e}")
 
     print(f"\nTask Complete. Files saved in: {os.path.abspath(OUTPUT_DIR)}")
 
